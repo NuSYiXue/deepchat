@@ -34,7 +34,11 @@ export const MessageFile = ({
   onRetry: (() => void) | null
 }) => {
   const t = useTranslate()
-  const { image, url, link } = useFileView(file.id, file.name)
+  // 带上内存原件：刚落盘的消息原件可能还没写进服务端，按 ID 读会 404
+  const view = useFileView(file.id, file.name, file.blob)
+  // 扩展名推不出类型时（无扩展名的文件）以附件登记时的 isImage 为准
+  const image = view.image || file.isImage
+  const { url, link } = view
   const [failedUrl, setFailedUrl] = useState<string | null>(null)
   const upload = useUploadState(file)
   const uploading = upload?.status === 'uploading'

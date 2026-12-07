@@ -3,7 +3,8 @@ import { getFileViewType, isImage } from '../../services/attachments.js'
 import { loadFile } from '../../services/chat/db.js'
 
 const createViewUrl = (original: Blob, type: string) => {
-  const blob = original.slice(0, original.size, type || 'application/octet-stream')
+  // 扩展名推不出类型时（例如无扩展名的文件），回退到原件自带的 MIME
+  const blob = original.slice(0, original.size, type || original.type || 'application/octet-stream')
   if (type !== 'image/svg+xml') {
     return URL.createObjectURL(blob)
   }
@@ -16,14 +17,21 @@ const createViewUrl = (original: Blob, type: string) => {
   })
 }
 
-/** 草稿传 File，已发送的附件传文件 ID（loadFile 会从服务端取回原件）。 */
-export const useFileView = (source: File | string, name: string) => {
+/**
+ * 草稿传 File；已发送的附件传文件 ID，同时可带上内存原件。
+ *
+ * 带上原件（local）很重要：发送后消息会立刻进 UI 并开始渲染，而「把原件
+ * POST 到 /api/files/:id」是异步的。此时按 ID 去 GET 必然 404，useFileView
+ * 就会退化成文件卡片，直到刷新才恢复。直接在内存里有原件时就不该发这个请求。
+ */
+export const useFileView = (source: File | string, name: string, local?: Blob) => {
   const type = getFileViewType(name)
   const [state, setState] = useState<{ source: File | string; type: string; url: string | null }>()
   useEffect(() => {
     let active = true
-    const original = typeof source === 'string' ? loadFile(source) : Promise.resolve(source)
-    const pending = original
+    const original =
+      local ?? (typeof source === 'string' ? loadFile(source) : Promise.resolve(source))
+    const pending = Promise.resolve(original)
       .then((blob) => (active && blob ? createViewUrl(blob, type) : null))
       .catch(() => null)
     void pending.then((url) => {
@@ -39,7 +47,7 @@ export const useFileView = (source: File | string, name: string) => {
         }
       })
     }
-  }, [source, type])
+  }, [source, type, local])
 
   const url = state?.source === source && state.type === type ? state.url : undefined
   const image = isImage(type)
