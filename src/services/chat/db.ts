@@ -110,6 +110,29 @@ export const clearAllSessions = async (): Promise<void> => {
   await sendEmpty('/api/sessions', 'DELETE')
 }
 
+/**
+ * 批量写入暂存区原件。
+ *
+ * 上游这里同时支持 'files' 与 'filesStaging' 两个 store；本项目正式数据已移到
+ * 服务端，只剩暂存区，因此只保留 filesStaging 一条路径。
+ */
+const putFiles = async (files: StoredFile[]) => {
+  if (!files.length) {
+    return
+  }
+  const tx = (await getDB()).transaction('filesStaging', 'readwrite')
+  await Promise.all([...files.map((file) => tx.store.put(file)), tx.done])
+}
+
+/** 中止事务；失败说明它已因请求失败自行结束，忽略即可 */
+const abortTransaction = (tx: { abort(): void }) => {
+  try {
+    tx.abort()
+  } catch {
+    // 事务已中止
+  }
+}
+
 // ---------- 附件 ----------
 
 const uploadFile = async ({ id, blob }: StoredFile): Promise<void> => {
@@ -170,40 +193,53 @@ export const clearStaging = async (): Promise<void> => {
   ])
 }
 
-export const addStagingSession = async (session: Session): Promise<void> => {
-  await (await getDB()).add('sessionsStaging', session)
+export const addStagingSessions = async (sessions: Session[]): Promise<void> => {
+  if (!sessions.length) {
+    return
+  }
+  const tx = (await getDB()).transaction('sessionsStaging', 'readwrite')
+  await Promise.all([...sessions.map((session) => tx.store.add(session)), tx.done])
 }
 
-const putStagingFiles = async (files: StoredFile[]) => {
-  const tx = (await getDB()).transaction('filesStaging', 'readwrite')
-  await Promise.all([...files.map((file) => tx.store.put(file)), tx.done])
-}
+export const saveStagingFiles = (files: StoredFile[]): Promise<void> => putFiles(files)
 
-export const saveStagingFiles = (files: StoredFile[]): Promise<void> => putStagingFiles(files)
-
-/** 图片位于会话 JSON 之后；全部读完后回填具体 MIME，保留归档给出的 isImage 标识。 */
-export const updateStagingFileTypes = async (types: ReadonlyMap<string, string>): Promise<void> => {
+/** 回填 MIME，保留归档中的 isImage 标识。 */
+export const updateStagingFileTypes = async (
+  types: ReadonlyMap<string, string>,
+  sessionIds: ReadonlySet<string>
+): Promise<void> => {
+  if (sessionIds.size === 0) {
+    return
+  }
   const tx = (await getDB()).transaction('sessionsStaging', 'readwrite')
   await Promise.all([
     (async () => {
-      for (let cursor = await tx.store.openCursor(); cursor; cursor = await cursor.continue()) {
-        const session = cursor.value
-        let changed = false
-        for (const message of session.messages) {
-          if (message.role !== 'user') {
+      try {
+        for (const id of sessionIds) {
+          const session = await tx.store.get(id)
+          if (!session) {
             continue
           }
-          for (const file of message.files) {
-            const type = types.get(file.id) ?? ''
-            if (file.mimeType !== type) {
-              file.mimeType = type
-              changed = true
+          let changed = false
+          for (const message of session.messages) {
+            if (message.role !== 'user') {
+              continue
+            }
+            for (const file of message.files) {
+              const type = types.get(file.id) ?? ''
+              if (file.mimeType !== type) {
+                file.mimeType = type
+                changed = true
+              }
             }
           }
+          if (changed) {
+            await tx.store.put(session)
+          }
         }
-        if (changed) {
-          await cursor.update(session)
-        }
+      } catch (error) {
+        abortTransaction(tx)
+        throw error
       }
     })(),
     tx.done,
